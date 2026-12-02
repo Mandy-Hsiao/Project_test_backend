@@ -33,7 +33,7 @@ AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
 AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
 AZURE_OPENAI_EMBEDDING_DEPLOYMENT = os.getenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")
 
-MODEL = os.getenv("RAG_GEMINI_MODEL", "gemini-3.6-flash")
+MODEL = os.getenv("RAG_GEMINI_MODEL", "gemini-4-hydrogen")
 DISCOVERY_TOP_K = max(10, min(int(os.getenv("RAG_RETRIEVAL_TOP_K", "35")), 100))
 DOCUMENT_TOP_K = max(8, min(int(os.getenv("RAG_DOCUMENT_TOP_K", "20")), 100))
 CONTEXT_TOP_K = max(3, min(int(os.getenv("RAG_CONTEXT_TOP_K", "10")), 24))
