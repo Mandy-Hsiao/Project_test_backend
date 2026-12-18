@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import uuid
 
+try:
+    from .source_links import source_url
+except ImportError:
+    from source_links import source_url
+
 
 JOB_TITLE = re.compile(r"^證券公司[^\n]{2,50}(?:人員|工程師|管理師)(?:[（(][^\n]{1,30}[）)])?$")
 TITLE_TERMS = re.compile(r"(?:規範|基準|辦法|指南|作業程序|操作說明|操作手冊)$")
@@ -94,6 +99,7 @@ def enrich_chunks(chunks: list[dict]) -> list[dict]:
         for i, chunk in enumerate(document_chunks):
             metadata_by_id[chunk["chunk_id"]] = {
                 "document_id": document_id,
+                "source_url": source_url(chunk.get("storage_path"), chunk.get("page")),
                 "document_title": title,
                 "document_type": doc_type,
                 "chunk_seq": i,
