@@ -73,7 +73,7 @@ def gemini_test():
 
         interaction = create_gemini_interaction(
             prompt="請只回答：Gemini 測試成功",
-            model="gemini-3.6-flash"
+            model="gemini-4-hydrogen"
         )
 
         return {
@@ -283,7 +283,7 @@ def make_title(data: TitleRequest):
     try:
         interaction = create_gemini_interaction(
             prompt=prompt,
-            model="gemini-3.6-flash"
+            model="gemini-4-hydrogen"
         )
         title = _clean_title(interaction.output_text)
     except Exception as exc:
