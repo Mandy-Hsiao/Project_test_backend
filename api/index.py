@@ -169,7 +169,7 @@ def is_question_on_topic(question: str) -> bool:
     try:
         interaction = create_gemini_interaction(
             prompt=classify_prompt,
-            model="gemini-3.6-flash"
+            model="gemini-4-hydrogen"
         )
 
         answer = (interaction.output_text or "").strip()
