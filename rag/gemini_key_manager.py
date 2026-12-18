@@ -1,5 +1,7 @@
 import os
 import hashlib
+import math
+import time
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,10 +27,24 @@ load_dotenv(
 # 2. Timeout
 # ============================================================
 
+def _positive_seconds(name: str, default: float) -> float:
+    value = float(os.getenv(name, str(default)))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} 必須為正數")
+    return value
+
+
 CONNECT_TIMEOUT = 5.0
-READ_TIMEOUT = 120.0
+READ_TIMEOUT = _positive_seconds("GEMINI_READ_TIMEOUT", 30.0)
 WRITE_TIMEOUT = 10.0
 POOL_TIMEOUT = 5.0
+
+# 單次 Gemini 邏輯呼叫的重試預算，而非整個 RAG 請求的總時限。
+# HTTPX 各 timeout 為分階段的網路等待限制，並非硬性總牆鐘時間。
+CALL_BUDGET_SECONDS = _positive_seconds("GEMINI_CALL_BUDGET_SECONDS", 45.0)
+
+# 一次邏輯呼叫的最大嘗試次數，不因為環境中有 20 把 Key 而掃完全部。
+MAX_ATTEMPTS = max(1, min(3, int(os.getenv("GEMINI_MAX_ATTEMPTS", "2"))))
 
 
 # ============================================================
@@ -181,6 +197,14 @@ def create_gemini_interaction(
         api_keys
     )
 
+    attempt_limit = min(key_count, MAX_ATTEMPTS)
+    started_at = time.monotonic()
+
+    print(
+        f"[Gemini] model={model} max_attempts={attempt_limit} "
+        f"read_timeout={READ_TIMEOUT:.1f}s retry_budget={CALL_BUDGET_SECONDS:.1f}s",
+        flush=True
+    )
 
     print(
         "\n========================================"
@@ -253,29 +277,32 @@ def create_gemini_interaction(
     }
 
 
-    timeout = httpx.Timeout(
-
-        connect=CONNECT_TIMEOUT,
-
-        read=READ_TIMEOUT,
-
-        write=WRITE_TIMEOUT,
-
-        pool=POOL_TIMEOUT
-
-    )
-
-
     last_error = None
     start_key_index = _current_key_index
+
+    attempts_started = 0
 
     # ========================================================
     # 從目前 Key 開始輪流嘗試
     # ========================================================
 
     for offset in range(
-        key_count
+        attempt_limit
     ):
+
+        # 每次重試前檢查剩餘預算，避免連續等待多組完整 timeout。
+        remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
+        if remaining <= 1.0:
+            print("[Gemini] 重試預算已耗盡，停止嘗試其他 Key", flush=True)
+            last_error = TimeoutError("Gemini 重試預算已耗盡")
+            break
+
+        timeout = httpx.Timeout(
+            connect=min(CONNECT_TIMEOUT, remaining),
+            read=min(READ_TIMEOUT, remaining),
+            write=min(WRITE_TIMEOUT, remaining),
+            pool=min(POOL_TIMEOUT, remaining)
+        )
 
         key_index = (
             start_key_index
@@ -320,8 +347,16 @@ def create_gemini_interaction(
         # 發送 Gemini Request
         # ====================================================
 
-        try:
+        attempt_started = time.monotonic()
+        attempts_started += 1
 
+        print(
+            f"[Gemini] attempt={attempts_started}/{attempt_limit} "
+            f"remaining={remaining:.1f}s request_start",
+            flush=True
+        )
+
+        try:
             with httpx.Client(
                 timeout=timeout
             ) as client:
@@ -340,9 +375,13 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.TimeoutException as exc:
-
             last_error = exc
 
+            print(
+                f"[Gemini] attempt={attempts_started} timeout={type(exc).__name__} "
+                f"elapsed={time.monotonic() - attempt_started:.1f}s",
+                flush=True
+            )
 
             print(
                 f"⏱️ Key "
@@ -368,10 +407,12 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.RequestError as exc:
-
             last_error = exc
-
-
+            print(
+                f"[Gemini] attempt={attempts_started} network_error={type(exc).__name__} "
+                f"elapsed={time.monotonic() - attempt_started:.1f}s",
+                flush=True
+            )
             print(
                 f"🌐 Key "
                 f"{key_index + 1} "
@@ -402,8 +443,10 @@ def create_gemini_interaction(
 
 
         print(
-            f"Gemini HTTP Status："
-            f"{status_code}"
+            f"[Gemini] HTTP {status_code} "
+            f"attempt={attempts_started} "
+            f"elapsed={time.monotonic() - attempt_started:.1f}s",
+            flush=True
         )
 
 
@@ -512,6 +555,13 @@ def create_gemini_interaction(
             # 模擬 Gemini Interaction
             # =================================================
 
+            # 記住本次已成功的 Key，供同一個 warm instance 下次使用。
+            _current_key_index = key_index
+            print(
+                f"[Gemini] success total_elapsed={time.monotonic() - started_at:.1f}s",
+                flush=True
+            )
+
             return SimpleNamespace(
                 output_text=output_text,
                 usage=usage
@@ -538,12 +588,12 @@ def create_gemini_interaction(
             }
 
 
+        # 只保留狀態資訊，避免將服務端回傳的原始內容寫入日誌。
+        provider_status = ""
+        if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict):
+            provider_status = str(error_data["error"].get("status") or "")[:80]
         last_error = RuntimeError(
-
-            f"Gemini HTTP "
-            f"{status_code}: "
-            f"{error_data}"
-
+            f"Gemini HTTP {status_code} {provider_status}".strip()
         )
 
 
@@ -556,17 +606,13 @@ def create_gemini_interaction(
         if status_code == 429:
 
             print(
-                f"⚠️ Key "
-                f"{key_index + 1} "
-                "已達 quota / rate limit"
+                "[Gemini] HTTP 429：已達 quota / rate limit，停止本輪重試。"
+                "同一 project 的 API Key 通常共用配額。",
+                flush=True
             )
 
-            print(
-                "➡️ 自動切換下一把 Key"
-            )
-
-
-            continue
+            # 不用輪詢其他 Key 來規避服務的配額限制。
+            raise last_error
 
 
         # ====================================================
@@ -629,9 +675,9 @@ def create_gemini_interaction(
         )
 
         print(
-            error_data
+            f"[Gemini] terminal_error={last_error}",
+            flush=True
         )
-
 
         raise last_error
 
@@ -640,18 +686,19 @@ def create_gemini_interaction(
     # 所有 Key 都失敗
     # ========================================================
 
+    elapsed = time.monotonic() - started_at
     print(
-        "\n❌ 所有 Gemini API Key "
-        "皆無法成功呼叫"
+        f"[Gemini] stopped attempts={attempts_started}/{attempt_limit} "
+        f"total_elapsed={elapsed:.1f}s "
+        f"last_error={type(last_error).__name__ if last_error else 'None'}",
+        flush=True
     )
 
-    print(
-        "最後錯誤：",
-        repr(last_error)
-    )
-
+    if isinstance(last_error, (httpx.TimeoutException, TimeoutError)):
+        raise TimeoutError(
+            f"Gemini 呼叫逾時，已停止重試（{attempts_started} 次、{elapsed:.1f} 秒）。"
+        ) from last_error
 
     raise RuntimeError(
-        "所有 Gemini API Key "
-        "目前皆無法成功呼叫。"
-    )
+        f"Gemini 呼叫失敗，已停止重試（{attempts_started} 次、{elapsed:.1f} 秒）。"
+    ) from last_error
