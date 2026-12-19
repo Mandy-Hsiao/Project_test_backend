@@ -311,16 +311,19 @@ def test1(data: QuestionRequest):
             "message": "請輸入問題。"
         }
 
-    on_topic = is_question_on_topic(question)
+    # 不再用 Gemini 判斷主題。
+    # 三層過濾都在 get_rag_answer() 裡：
+    #   第一層：規則過濾（rag/question_filter.py），不呼叫任何 API
+    #   第二層：Pinecone 資料充分性檢查，資料不足直接回覆，不呼叫 Gemini
+    #   第三層：通過前兩層才呼叫 Gemini 回答
+    result = get_rag_answer(question)
 
-    if not on_topic:
+    # 第一層攔截 → 維持原本 judge 的 blocked 回傳格式
+    if result.get("status") == "blocked":
         return {
             "status": "blocked",
-            "message": OFF_TOPIC_MESSAGE
+            "message": result["answer"]
         }
-
-    # 相關就照原本的邏輯繼續走 RAG 回答
-    result = get_rag_answer(question)
 
     return {
         "status": "ok",
