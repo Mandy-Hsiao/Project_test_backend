@@ -2,7 +2,8 @@ import os
 import hashlib
 import math
 import time
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from email.utils import parsedate_to_datetime
 
 from pathlib import Path
@@ -63,6 +64,12 @@ RETRY_BASE_SECONDS = _positive_seconds("GEMINI_RETRY_BASE_SECONDS", 0.5)
 # ============================================================
 
 _current_key_index = 0
+
+# 每把 Key 對應獨立 Google Cloud Project（本專案的配置前提）。
+# 只將 Key 的完整 SHA-256 雜湊與 model 作為索引，不記錄明文 Key。
+# 每日配額、暫時限流皆只影響發生錯誤的 Key。
+_daily_quota_blocked_until = {}
+_rate_limit_blocked_until = {}
 
 
 # ============================================================
@@ -244,6 +251,35 @@ def _has_daily_quota_error(error_data):
 
 
 # ============================================================
+# 獨立 Project 的配額狀態
+# ============================================================
+
+def _quota_state_key(api_key, model):
+    return (model, hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+
+
+def _next_daily_quota_reset():
+    """傳回下一個美國太平洋時間午夜的 Unix timestamp。"""
+    try:
+        pacific = ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        # Windows 若無 tzdata，仍可在本次請求內跳過該 Key；
+        # 不猜測下一個配額重置時間，以免錯誤封鎖。
+        return None
+
+    now = datetime.fromtimestamp(time.time(), pacific)
+    tomorrow = now.date() + timedelta(days=1)
+    return datetime(
+        tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=pacific
+    ).timestamp()
+
+
+def _is_daily_quota_blocked(state_key):
+    until = _daily_quota_blocked_until.get(state_key, 0.0)
+    return until > time.time()
+
+
+# ============================================================
 # 7. Gemini API Key 自動切換
 #
 # 注意：
@@ -362,43 +398,66 @@ def create_gemini_interaction(
 
     attempts_started = 0
     invalid_key_indices = set()
-    consecutive_429s = 0
-    next_attempt_at = started_at
-    last_attempt_round = 0
+    daily_exhausted_indices = set()
+    attempts_by_key = [0] * key_count
+    cooldown_until = [started_at] * key_count
+    states = [_quota_state_key(key, model) for key in api_keys]
+    cursor = start_key_index % key_count
 
-    # ========================================================
-    # 從目前 Key 開始多輪輪巡
-    # 例如 3 把 Key：1 → 2 → 3 → 1 → 2 → 3，直到成功或達上限。
-    # ========================================================
+    # 每次只選擇尚未達每日配額、認證有效、且已冷卻的 Key。
+    # 每把 Key 最多嘗試 MAX_ROUNDS 次；跳過 Key 不消耗實際嘗試次數。
+    while attempts_started < attempt_limit:
 
-    for offset in range(attempt_limit):
+        for idx, state_key in enumerate(states):
+            if _is_daily_quota_blocked(state_key):
+                daily_exhausted_indices.add(idx)
 
-        round_no = offset // key_count + 1
-        key_index = (start_key_index + offset) % key_count
+        if len(daily_exhausted_indices) == key_count:
+            raise RuntimeError(
+                f"Gemini 所有 {key_count} 組 API Key 均已達每日配額，"
+                "請等待配額重置。"
+            ) from last_error
 
-        # 401/403 為認證或權限問題，不在本次呼叫中反覆嘗試該 Key。
-        if key_index in invalid_key_indices:
-            continue
+        candidates = [
+            (cursor + i) % key_count
+            for i in range(key_count)
+            if (cursor + i) % key_count not in invalid_key_indices
+            and (cursor + i) % key_count not in daily_exhausted_indices
+            and attempts_by_key[(cursor + i) % key_count] < MAX_ROUNDS
+        ]
 
-        # 非 429 錯誤在跨輪時也稍作退避，避免緊密重送請求。
-        if last_attempt_round and round_no > last_attempt_round and consecutive_429s == 0:
-            next_attempt_at = max(
-                next_attempt_at,
-                time.monotonic() + min(8.0, RETRY_BASE_SECONDS * 2 ** (round_no - 2))
+        if not candidates:
+            print("[Gemini] 無其他可用 Key，停止本次重試", flush=True)
+            break
+
+        now = time.monotonic()
+        ready_at = {
+            idx: max(
+                cooldown_until[idx],
+                _rate_limit_blocked_until.get(states[idx], 0.0)
             )
+            for idx in candidates
+        }
+        ready = [idx for idx in candidates if ready_at[idx] <= now]
 
-        remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
-        delay = max(0.0, next_attempt_at - time.monotonic())
-        if delay > 0:
+        if not ready:
+            # 僅在所有可用 Project 均處於冷卻時才等待。
+            delay = max(0.0, min(ready_at.values()) - now)
+            remaining = CALL_BUDGET_SECONDS - (now - started_at)
             if delay + 1.0 >= remaining:
                 print(
-                    f"[Gemini] 下一次重試需等待 {delay:.2f}s，"
-                    "已超出剩餘重試預算，停止嘗試",
+                    f"[Gemini] 所有可用 Key 正在冷卻；最早需等待 {delay:.2f}s，"
+                    "超過剩餘重試預算",
                     flush=True
                 )
                 break
-            print(f"[Gemini] 等待 {delay:.2f}s 後進入下一次嘗試", flush=True)
+            print(f"[Gemini] 所有可用 Key 正在冷卻，等待 {delay:.2f}s", flush=True)
             time.sleep(delay)
+            continue
+
+        key_index = ready[0]
+        cursor = (key_index + 1) % key_count
+        round_no = attempts_by_key[key_index] + 1
 
         # 每次重試前檢查剩餘預算，避免連續等待多組完整 timeout。
         remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
@@ -454,7 +513,11 @@ def create_gemini_interaction(
 
         attempt_started = time.monotonic()
         attempts_started += 1
-        last_attempt_round = round_no
+        attempts_by_key[key_index] += 1
+        # 一般失敗的短暫退避；若收到 429，後續再延長該 Key 的冷卻。
+        cooldown_until[key_index] = (
+            attempt_started + min(8.0, RETRY_BASE_SECONDS * 2 ** (round_no - 1))
+        )
 
         print(
             f"[Gemini] attempt={attempts_started}/{attempt_limit} "
@@ -481,7 +544,6 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.TimeoutException as exc:
-            consecutive_429s = 0
             last_error = exc
 
             print(
@@ -514,7 +576,6 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.RequestError as exc:
-            consecutive_429s = 0
             last_error = exc
             print(
                 f"[Gemini] attempt={attempts_started} network_error={type(exc).__name__} "
@@ -549,9 +610,6 @@ def create_gemini_interaction(
             response.status_code
         )
 
-
-        if status_code != 429:
-            consecutive_429s = 0
 
         print(
             f"[Gemini] HTTP {status_code} "
@@ -716,31 +774,53 @@ def create_gemini_interaction(
 
         if status_code == 429:
 
-            # 明確達每日配額時，在本次呼叫內重送無法解決。
+            _current_key_index = cursor
+
             if _has_daily_quota_error(error_data):
+                # 每日配額只封鎖目前 Project，其他 Project 立即繼續。
+                daily_exhausted_indices.add(key_index)
+                reset_at = _next_daily_quota_reset()
+                if reset_at is not None:
+                    _daily_quota_blocked_until[states[key_index]] = reset_at
+                    reset_text = datetime.fromtimestamp(
+                        reset_at, timezone.utc
+                    ).isoformat()
+                else:
+                    reset_text = "本次呼叫內跳過（系統缺少時區資料）"
+
                 print(
-                    "[Gemini] HTTP 429：偵測到每日配額限制，停止本次重試。",
+                    f"[Gemini] HTTP 429：Key {key_index + 1}/{key_count} "
+                    f"每日配額已達上限，跳過此 Key；"
+                    f"已耗盡 {len(daily_exhausted_indices)}/{key_count} 組，"
+                    f"重置時間={reset_text}。",
                     flush=True
                 )
-                raise last_error
 
-            consecutive_429s += 1
+                if len(daily_exhausted_indices) == key_count:
+                    raise RuntimeError(
+                        f"Gemini 所有 {key_count} 組 API Key 均已達每日配額，"
+                        "請等待配額重置。"
+                    ) from last_error
 
-            # Retry-After / RetryInfo 可能適用於同一 project 的所有 Key。
-            # 不忽略服務端要求的冷卻時間，也避免立即連續重送。
+                continue
+
+            # 暫時限流只冷卻目前 Project，無須等待其他獨立 Project。
             server_delay = _retry_after_seconds(response, error_data)
             backoff = min(
                 8.0,
-                RETRY_BASE_SECONDS * 2 ** min(consecutive_429s - 1, 4)
+                RETRY_BASE_SECONDS * 2 ** min(round_no - 1, 4)
             )
             delay = max(server_delay, backoff)
-            next_attempt_at = time.monotonic() + delay
-
-            _current_key_index = (key_index + 1) % key_count
+            until = time.monotonic() + delay
+            cooldown_until[key_index] = until
+            _rate_limit_blocked_until[states[key_index]] = max(
+                _rate_limit_blocked_until.get(states[key_index], 0.0),
+                until
+            )
 
             print(
-                f"[Gemini] HTTP 429：第 {round_no}/{MAX_ROUNDS} 輪，"
-                f"冷卻 {delay:.2f}s 後切換下一組可用 Key。",
+                f"[Gemini] HTTP 429：Key {key_index + 1}/{key_count} "
+                f"暫時限流，冷卻 {delay:.2f}s；立即切換其他可用 Key。",
                 flush=True
             )
 
@@ -825,6 +905,11 @@ def create_gemini_interaction(
     # ========================================================
 
     elapsed = time.monotonic() - started_at
+    print(
+        f"[Gemini] daily_quota_exhausted={len(daily_exhausted_indices)}/{key_count} "
+        f"invalid_keys={len(invalid_key_indices)}/{key_count}",
+        flush=True
+    )
     print(
         f"[Gemini] stopped attempts={attempts_started}/{attempt_limit} "
         f"total_elapsed={elapsed:.1f}s "
