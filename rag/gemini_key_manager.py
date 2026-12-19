@@ -34,13 +34,14 @@ load_dotenv(
 # 只有 GEMINI_API_KEY_1 ～ GEMINI_API_KEY_7 仍從環境變數讀取，
 # 避免將 API Key 明文寫進 Git 或程式碼。
 CONNECT_TIMEOUT = 5.0
-READ_TIMEOUT = 30.0
+# 單次 Gemini 讀取逾時縮短，避免慢速失敗的 Key 耗去大半輪巡預算。
+READ_TIMEOUT = 12.0
 WRITE_TIMEOUT = 10.0
 POOL_TIMEOUT = 5.0
 
 # 單次 Gemini 邏輯呼叫的重試預算，而非整個 RAG 請求的總時限。
 # HTTPX 各 timeout 為分階段的網路等待限制，並非硬性總牆鐘時間。
-CALL_BUDGET_SECONDS = 45.0
+CALL_BUDGET_SECONDS = 90.0
 
 # 固定七個獨立 Project，每把 Key 最多三次嘗試。
 EXPECTED_KEY_COUNT = 7
@@ -529,9 +530,10 @@ def create_gemini_interaction(
             last_error = TimeoutError("Gemini 重試預算已耗盡")
             break
 
+        actual_read_timeout = min(READ_TIMEOUT, remaining)
         timeout = httpx.Timeout(
             connect=min(CONNECT_TIMEOUT, remaining),
-            read=min(READ_TIMEOUT, remaining),
+            read=actual_read_timeout,
             write=min(WRITE_TIMEOUT, remaining),
             pool=min(POOL_TIMEOUT, remaining)
         )
@@ -583,7 +585,8 @@ def create_gemini_interaction(
 
         print(
             f"[Gemini] attempt={attempts_started}/{attempt_limit} "
-            f"remaining={remaining:.1f}s request_start",
+            f"key={key_slot} remaining={remaining:.1f}s "
+            f"read_timeout={actual_read_timeout:.1f}s request_start",
             flush=True
         )
 
