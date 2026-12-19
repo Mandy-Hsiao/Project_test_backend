@@ -2,6 +2,8 @@ import os
 import hashlib
 import math
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,8 +45,14 @@ POOL_TIMEOUT = 5.0
 # HTTPX 各 timeout 為分階段的網路等待限制，並非硬性總牆鐘時間。
 CALL_BUDGET_SECONDS = _positive_seconds("GEMINI_CALL_BUDGET_SECONDS", 45.0)
 
-# 一次邏輯呼叫的最大嘗試次數，不因為環境中有 20 把 Key 而掃完全部。
-MAX_ATTEMPTS = max(1, min(3, int(os.getenv("GEMINI_MAX_ATTEMPTS", "2"))))
+# 多輪輪巡設定：每輪依序嘗試所有可用 Key，成功立即返回。
+# 最多可讀入 20 把 Key；MAX_ATTEMPTS 與時間預算仍是額外的停止條件。
+MAX_ROUNDS = max(1, min(5, int(os.getenv("GEMINI_MAX_ROUNDS", "3"))))
+MAX_ATTEMPTS = max(1, min(20 * MAX_ROUNDS, int(
+    os.getenv("GEMINI_MAX_ATTEMPTS", str(20 * MAX_ROUNDS))
+)))
+RETRY_BASE_SECONDS = _positive_seconds("GEMINI_RETRY_BASE_SECONDS", 0.5)
+
 
 
 # ============================================================
@@ -164,6 +172,78 @@ def extract_output_text(data):
 
 
 # ============================================================
+# Gemini 限流等待時間（HTTP Retry-After 或 Google RetryInfo）
+# ============================================================
+
+def _retry_after_seconds(response, error_data):
+    """取得服務端要求的等待秒數；無有效提示時返回 0。"""
+    delays = []
+    retry_after = response.headers.get("Retry-After", "").strip()
+
+    if retry_after:
+        try:
+            delays.append(float(retry_after))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(retry_after)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delays.append(retry_at.timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    if isinstance(error_data, dict):
+        error = error_data.get("error", {})
+        details = error.get("details", []) if isinstance(error, dict) else []
+        if isinstance(details, list):
+            for detail in details:
+                if not isinstance(detail, dict):
+                    continue
+                if not str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+                    continue
+                retry_delay = detail.get("retryDelay")
+                if isinstance(retry_delay, str) and retry_delay.endswith("s"):
+                    try:
+                        delays.append(float(retry_delay[:-1]))
+                    except ValueError:
+                        pass
+
+    return max([0.0] + [
+        delay for delay in delays if math.isfinite(delay) and delay >= 0
+    ])
+
+
+def _has_daily_quota_error(error_data):
+    """僅在結構化回應明確指出每日配額時，停止本次呼叫。"""
+    if not isinstance(error_data, dict):
+        return False
+    error = error_data.get("error", {})
+    if not isinstance(error, dict):
+        return False
+    details = error.get("details", [])
+    if not isinstance(details, list):
+        return False
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        if not str(detail.get("@type", "")).endswith("google.rpc.QuotaFailure"):
+            continue
+        violations = detail.get("violations", [])
+        if not isinstance(violations, list):
+            continue
+        for violation in violations:
+            if not isinstance(violation, dict):
+                continue
+            quota = (
+                str(violation.get("quotaId", "")) + " " +
+                str(violation.get("quotaMetric", ""))
+            ).lower().replace("_", "").replace("-", "")
+            if "perday" in quota or "daily" in quota:
+                return True
+    return False
+
+
+# ============================================================
 # 7. Gemini API Key 自動切換
 #
 # 注意：
@@ -197,11 +277,11 @@ def create_gemini_interaction(
         api_keys
     )
 
-    attempt_limit = min(key_count, MAX_ATTEMPTS)
+    attempt_limit = min(key_count * MAX_ROUNDS, MAX_ATTEMPTS)
     started_at = time.monotonic()
 
     print(
-        f"[Gemini] model={model} max_attempts={attempt_limit} "
+        f"[Gemini] model={model} max_rounds={MAX_ROUNDS} max_attempts={attempt_limit} "
         f"read_timeout={READ_TIMEOUT:.1f}s retry_budget={CALL_BUDGET_SECONDS:.1f}s",
         flush=True
     )
@@ -281,14 +361,44 @@ def create_gemini_interaction(
     start_key_index = _current_key_index
 
     attempts_started = 0
+    invalid_key_indices = set()
+    consecutive_429s = 0
+    next_attempt_at = started_at
+    last_attempt_round = 0
 
     # ========================================================
-    # 從目前 Key 開始輪流嘗試
+    # 從目前 Key 開始多輪輪巡
+    # 例如 3 把 Key：1 → 2 → 3 → 1 → 2 → 3，直到成功或達上限。
     # ========================================================
 
-    for offset in range(
-        attempt_limit
-    ):
+    for offset in range(attempt_limit):
+
+        round_no = offset // key_count + 1
+        key_index = (start_key_index + offset) % key_count
+
+        # 401/403 為認證或權限問題，不在本次呼叫中反覆嘗試該 Key。
+        if key_index in invalid_key_indices:
+            continue
+
+        # 非 429 錯誤在跨輪時也稍作退避，避免緊密重送請求。
+        if last_attempt_round and round_no > last_attempt_round and consecutive_429s == 0:
+            next_attempt_at = max(
+                next_attempt_at,
+                time.monotonic() + min(8.0, RETRY_BASE_SECONDS * 2 ** (round_no - 2))
+            )
+
+        remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
+        delay = max(0.0, next_attempt_at - time.monotonic())
+        if delay > 0:
+            if delay + 1.0 >= remaining:
+                print(
+                    f"[Gemini] 下一次重試需等待 {delay:.2f}s，"
+                    "已超出剩餘重試預算，停止嘗試",
+                    flush=True
+                )
+                break
+            print(f"[Gemini] 等待 {delay:.2f}s 後進入下一次嘗試", flush=True)
+            time.sleep(delay)
 
         # 每次重試前檢查剩餘預算，避免連續等待多組完整 timeout。
         remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
@@ -304,11 +414,6 @@ def create_gemini_interaction(
             pool=min(POOL_TIMEOUT, remaining)
         )
 
-        key_index = (
-            start_key_index
-            + offset
-        ) % key_count
-
         api_key = (
             api_keys[key_index]
         )
@@ -322,7 +427,7 @@ def create_gemini_interaction(
 
 
         print(
-            f"\n嘗試 Gemini API Key "
+            f"\n第 {round_no}/{MAX_ROUNDS} 輪：嘗試 Gemini API Key "
             f"{key_index + 1}/{key_count}"
         )
 
@@ -349,6 +454,7 @@ def create_gemini_interaction(
 
         attempt_started = time.monotonic()
         attempts_started += 1
+        last_attempt_round = round_no
 
         print(
             f"[Gemini] attempt={attempts_started}/{attempt_limit} "
@@ -375,6 +481,7 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.TimeoutException as exc:
+            consecutive_429s = 0
             last_error = exc
 
             print(
@@ -407,6 +514,7 @@ def create_gemini_interaction(
         # ====================================================
 
         except httpx.RequestError as exc:
+            consecutive_429s = 0
             last_error = exc
             print(
                 f"[Gemini] attempt={attempts_started} network_error={type(exc).__name__} "
@@ -441,6 +549,9 @@ def create_gemini_interaction(
             response.status_code
         )
 
+
+        if status_code != 429:
+            consecutive_429s = 0
 
         print(
             f"[Gemini] HTTP {status_code} "
@@ -605,14 +716,35 @@ def create_gemini_interaction(
 
         if status_code == 429:
 
+            # 明確達每日配額時，在本次呼叫內重送無法解決。
+            if _has_daily_quota_error(error_data):
+                print(
+                    "[Gemini] HTTP 429：偵測到每日配額限制，停止本次重試。",
+                    flush=True
+                )
+                raise last_error
+
+            consecutive_429s += 1
+
+            # Retry-After / RetryInfo 可能適用於同一 project 的所有 Key。
+            # 不忽略服務端要求的冷卻時間，也避免立即連續重送。
+            server_delay = _retry_after_seconds(response, error_data)
+            backoff = min(
+                8.0,
+                RETRY_BASE_SECONDS * 2 ** min(consecutive_429s - 1, 4)
+            )
+            delay = max(server_delay, backoff)
+            next_attempt_at = time.monotonic() + delay
+
+            _current_key_index = (key_index + 1) % key_count
+
             print(
-                "[Gemini] HTTP 429：已達 quota / rate limit，停止本輪重試。"
-                "同一 project 的 API Key 通常共用配額。",
+                f"[Gemini] HTTP 429：第 {round_no}/{MAX_ROUNDS} 輪，"
+                f"冷卻 {delay:.2f}s 後切換下一組可用 Key。",
                 flush=True
             )
 
-            # 不用輪詢其他 Key 來規避服務的配額限制。
-            raise last_error
+            continue
 
 
         # ====================================================
@@ -631,6 +763,12 @@ def create_gemini_interaction(
                 f"{key_index + 1} "
                 "驗證或權限異常"
             )
+
+            invalid_key_indices.add(key_index)
+
+            if len(invalid_key_indices) == key_count:
+                print("[Gemini] 所有 Key 均有認證或權限問題，停止重試", flush=True)
+                break
 
             print(
                 "➡️ 自動切換下一把 Key"
@@ -683,7 +821,7 @@ def create_gemini_interaction(
 
 
     # ========================================================
-    # 所有 Key 都失敗
+    # 所有嘗試均失敗或達到重試限制
     # ========================================================
 
     elapsed = time.monotonic() - started_at
