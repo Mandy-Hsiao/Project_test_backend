@@ -51,13 +51,11 @@ RETRY_BASE_SECONDS = 0.5
 
 
 # ============================================================
-# 3. 記住目前正在使用哪一把 Key
+# 3. 記憶各 Key 的配額及冷卻狀態
 #
-# Vercel warm instance 期間可以保留
-# 新 instance 重啟則會重新從 Key 1 開始
+# 每次請求固定從 Key 1 開始；不再記憶成功 Key 的起始位置。
+# 配額狀態在同一個 Vercel warm instance 可以保留。
 # ============================================================
-
-_current_key_index = 0
 
 # 每把 Key 對應獨立 Google Cloud Project（本專案的配置前提）。
 # 只將 Key 的完整 SHA-256 雜湊與 model 作為索引，不記錄明文 Key。
@@ -70,7 +68,7 @@ _rate_limit_blocked_until = {}
 # 4. 讀取所有 Gemini API Key
 # ============================================================
 
-def load_gemini_api_keys():
+def _load_gemini_api_key_entries():
 
     keys = []
     source_slots = {}
@@ -97,7 +95,7 @@ def load_gemini_api_keys():
             continue
 
         source_slots[key] = env_name
-        keys.append(key)
+        keys.append((index, key))
 
     # 僅記錄環境變數名稱、數量與是否重複，不記錄 API Key 的值。
     print(
@@ -131,6 +129,11 @@ def load_gemini_api_keys():
         )
 
     return keys
+
+
+def load_gemini_api_keys():
+    """保留舊函式介面；主程式另外取得真實環境變數編號。"""
+    return [key for _, key in _load_gemini_api_key_entries()]
 
 
 # ============================================================
@@ -317,9 +320,6 @@ def create_gemini_interaction(
     model: str = "gemini-3.6-flash"
 ):
 
-    global _current_key_index
-
-
     if not prompt:
 
         raise ValueError(
@@ -327,14 +327,10 @@ def create_gemini_interaction(
         )
 
 
-    api_keys = (
-        load_gemini_api_keys()
-    )
-
-
-    key_count = len(
-        api_keys
-    )
+    key_entries = _load_gemini_api_key_entries()
+    key_slots = [slot for slot, _ in key_entries]
+    api_keys = [key for _, key in key_entries]
+    key_count = len(api_keys)
 
     full_round_limit = key_count * MAX_ROUNDS
     attempt_limit = min(full_round_limit, MAX_ATTEMPTS)
@@ -426,70 +422,105 @@ def create_gemini_interaction(
 
 
     last_error = None
-    start_key_index = _current_key_index
-
     attempts_started = 0
     invalid_key_indices = set()
-    daily_exhausted_indices = set()
-    attempts_by_key = [0] * key_count
     cooldown_until = [started_at] * key_count
     states = [_quota_state_key(key, model) for key in api_keys]
-    cursor = start_key_index % key_count
+    daily_exhausted_indices = {
+        idx for idx, state_key in enumerate(states)
+        if _is_daily_quota_blocked(state_key)
+    }
 
-    # 每次只選擇尚未達每日配額、認證有效、且已冷卻的 Key。
-    # 每把 Key 最多嘗試 MAX_ROUNDS 次；跳過 Key 不消耗實際嘗試次數。
-    while attempts_started < attempt_limit:
+    def ready_at(idx):
+        return max(
+            cooldown_until[idx],
+            _rate_limit_blocked_until.get(states[idx], 0.0)
+        )
 
-        for idx, state_key in enumerate(states):
-            if _is_daily_quota_blocked(state_key):
-                daily_exhausted_indices.add(idx)
+    def raise_all_daily_exhausted():
+        raise RuntimeError(
+            f"Gemini 所有 {key_count} 組已載入的 API Key 均已達每日配額，"
+            "請等待配額重置。"
+        ) from last_error
 
-        if len(daily_exhausted_indices) == key_count:
-            raise RuntimeError(
-                f"Gemini 所有 {key_count} 組 API Key 均已達每日配額，"
-                "請等待配額重置。"
-            ) from last_error
+    # 嚴格順序：每一輪都依環境變數編號由小至大檢查。
+    # 缺少／重複的 Key 在載入階段已記錄；每日配額／冷卻／權限異常
+    # 則在每一輪逐一檢查並直接跳過，絕不回頭插隊。
+    for offset in range(full_round_limit):
 
-        candidates = [
-            (cursor + i) % key_count
-            for i in range(key_count)
-            if (cursor + i) % key_count not in invalid_key_indices
-            and (cursor + i) % key_count not in daily_exhausted_indices
-            and attempts_by_key[(cursor + i) % key_count] < MAX_ROUNDS
-        ]
-
-        if not candidates:
-            print("[Gemini] 無其他可用 Key，停止本次重試", flush=True)
+        if attempts_started >= attempt_limit:
             break
 
-        now = time.monotonic()
-        ready_at = {
-            idx: max(
-                cooldown_until[idx],
-                _rate_limit_blocked_until.get(states[idx], 0.0)
-            )
-            for idx in candidates
-        }
-        ready = [idx for idx in candidates if ready_at[idx] <= now]
+        round_no = offset // key_count + 1
+        key_index = offset % key_count
+        key_slot = key_slots[key_index]
 
-        if not ready:
-            # 僅在所有可用 Project 均處於冷卻時才等待。
-            delay = max(0.0, min(ready_at.values()) - now)
-            remaining = CALL_BUDGET_SECONDS - (now - started_at)
-            if delay + 1.0 >= remaining:
-                print(
-                    f"[Gemini] 所有可用 Key 正在冷卻；最早需等待 {delay:.2f}s，"
-                    "超過剩餘重試預算",
-                    flush=True
-                )
-                break
-            print(f"[Gemini] 所有可用 Key 正在冷卻，等待 {delay:.2f}s", flush=True)
-            time.sleep(delay)
+        if key_index == 0:
+            print(
+                f"[Gemini] round={round_no}/{MAX_ROUNDS} "
+                "嚴格順序輪巡 Key 1 → 7",
+                flush=True
+            )
+            if round_no > 1:
+                # 只有在完整上一輪已完成，而且所有可用 Key 都在冷卻時，
+                # 才在兩輪之間等待最早恢復的 Key；不等待個別 Key。
+                eligible = [
+                    idx for idx in range(key_count)
+                    if idx not in invalid_key_indices
+                    and idx not in daily_exhausted_indices
+                    and not _is_daily_quota_blocked(states[idx])
+                ]
+                if eligible:
+                    now = time.monotonic()
+                    delay = min(ready_at(idx) for idx in eligible) - now
+                    if delay > 0:
+                        remaining = CALL_BUDGET_SECONDS - (now - started_at)
+                        if delay + 1.0 >= remaining:
+                            print(
+                                f"[Gemini] 所有可用 Key 正在冷卻；最早需等待 "
+                                f"{delay:.2f}s，超過剩餘重試預算。",
+                                flush=True
+                            )
+                            break
+                        print(
+                            f"[Gemini] 全部可用 Key 正在冷卻，"
+                            f"本輪開始前等待 {delay:.2f}s。",
+                            flush=True
+                        )
+                        time.sleep(delay)
+                else:
+                    print("[Gemini] 無其他可用 Key，停止本次輪巡", flush=True)
+                    break
+
+        if (key_index in daily_exhausted_indices
+                or _is_daily_quota_blocked(states[key_index])):
+            daily_exhausted_indices.add(key_index)
+            print(
+                f"[Gemini] round={round_no}/{MAX_ROUNDS} "
+                f"skip Key {key_slot}：每日配額已耗盡",
+                flush=True
+            )
+            # 已全部耗盡時，完成本輪的跳過日誌後終止。
+            if len(daily_exhausted_indices) == key_count and key_index == key_count - 1:
+                raise_all_daily_exhausted()
             continue
 
-        key_index = ready[0]
-        cursor = (key_index + 1) % key_count
-        round_no = attempts_by_key[key_index] + 1
+        if key_index in invalid_key_indices:
+            print(
+                f"[Gemini] round={round_no}/{MAX_ROUNDS} "
+                f"skip Key {key_slot}：認證或權限異常",
+                flush=True
+            )
+            continue
+
+        delay = ready_at(key_index) - time.monotonic()
+        if delay > 0:
+            print(
+                f"[Gemini] round={round_no}/{MAX_ROUNDS} "
+                f"skip Key {key_slot}：仍在冷卻（剩餘 {delay:.2f}s）",
+                flush=True
+            )
+            continue
 
         # 每次重試前檢查剩餘預算，避免連續等待多組完整 timeout。
         remaining = CALL_BUDGET_SECONDS - (time.monotonic() - started_at)
@@ -519,7 +550,7 @@ def create_gemini_interaction(
 
         print(
             f"\n第 {round_no}/{MAX_ROUNDS} 輪：嘗試 Gemini API Key "
-            f"{key_index + 1}/{key_count}"
+            f"{key_slot}/{EXPECTED_KEY_COUNT}"
         )
 
         print(
@@ -545,7 +576,6 @@ def create_gemini_interaction(
 
         attempt_started = time.monotonic()
         attempts_started += 1
-        attempts_by_key[key_index] += 1
         # 一般失敗的短暫退避；若收到 429，後續再延長該 Key 的冷卻。
         cooldown_until[key_index] = (
             attempt_started + min(8.0, RETRY_BASE_SECONDS * 2 ** (round_no - 1))
@@ -586,18 +616,13 @@ def create_gemini_interaction(
 
             print(
                 f"⏱️ Key "
-                f"{key_index + 1} "
+                f"{key_slot} "
                 "呼叫 Timeout"
             )
 
             print(
                 "➡️ 自動切換下一把 Key"
             )
-
-
-            _current_key_index = (
-                key_index + 1
-            ) % key_count
 
 
             continue
@@ -616,7 +641,7 @@ def create_gemini_interaction(
             )
             print(
                 f"🌐 Key "
-                f"{key_index + 1} "
+                f"{key_slot} "
                 "發生網路錯誤："
                 f"{type(exc).__name__}"
             )
@@ -624,11 +649,6 @@ def create_gemini_interaction(
             print(
                 "➡️ 自動切換下一把 Key"
             )
-
-
-            _current_key_index = (
-                key_index + 1
-            ) % key_count
 
 
             continue
@@ -756,10 +776,10 @@ def create_gemini_interaction(
             # 模擬 Gemini Interaction
             # =================================================
 
-            # 記住本次已成功的 Key，供同一個 warm instance 下次使用。
-            _current_key_index = key_index
+            # 成功立即回傳；下一次請求仍從 Key 1 開始。
             print(
-                f"[Gemini] success total_elapsed={time.monotonic() - started_at:.1f}s",
+                f"[Gemini] success Key {key_slot} "
+                f"total_elapsed={time.monotonic() - started_at:.1f}s",
                 flush=True
             )
 
@@ -806,8 +826,6 @@ def create_gemini_interaction(
 
         if status_code == 429:
 
-            _current_key_index = cursor
-
             if _has_daily_quota_error(error_data):
                 # 每日配額只封鎖目前 Project，其他 Project 立即繼續。
                 daily_exhausted_indices.add(key_index)
@@ -821,7 +839,7 @@ def create_gemini_interaction(
                     reset_text = "本次呼叫內跳過（系統缺少時區資料）"
 
                 print(
-                    f"[Gemini] HTTP 429：Key {key_index + 1}/{key_count} "
+                    f"[Gemini] HTTP 429：Key {key_slot}/{EXPECTED_KEY_COUNT} "
                     f"每日配額已達上限，跳過此 Key；"
                     f"已耗盡 {len(daily_exhausted_indices)}/{key_count} 組，"
                     f"重置時間={reset_text}。",
@@ -829,10 +847,7 @@ def create_gemini_interaction(
                 )
 
                 if len(daily_exhausted_indices) == key_count:
-                    raise RuntimeError(
-                        f"Gemini 所有 {key_count} 組 API Key 均已達每日配額，"
-                        "請等待配額重置。"
-                    ) from last_error
+                    raise_all_daily_exhausted()
 
                 continue
 
@@ -851,7 +866,7 @@ def create_gemini_interaction(
             )
 
             print(
-                f"[Gemini] HTTP 429：Key {key_index + 1}/{key_count} "
+                f"[Gemini] HTTP 429：Key {key_slot}/{EXPECTED_KEY_COUNT} "
                 f"暫時限流，冷卻 {delay:.2f}s；立即切換其他可用 Key。",
                 flush=True
             )
@@ -872,7 +887,7 @@ def create_gemini_interaction(
 
             print(
                 f"⚠️ Key "
-                f"{key_index + 1} "
+                f"{key_slot} "
                 "驗證或權限異常"
             )
 
@@ -935,6 +950,13 @@ def create_gemini_interaction(
     # ========================================================
     # 所有嘗試均失敗或達到重試限制
     # ========================================================
+
+    daily_exhausted_indices.update(
+        idx for idx, state_key in enumerate(states)
+        if _is_daily_quota_blocked(state_key)
+    )
+    if len(daily_exhausted_indices) == key_count:
+        raise_all_daily_exhausted()
 
     elapsed = time.monotonic() - started_at
     print(
