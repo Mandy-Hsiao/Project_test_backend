@@ -20,9 +20,11 @@ from pinecone import Pinecone
 
 try:
     from .gemini_key_manager import create_gemini_interaction
+    from .question_filter import check_question
     from .source_links import collect_sources
 except ImportError:  # support `python rag/rag_answer.py`
     from gemini_key_manager import create_gemini_interaction
+    from question_filter import check_question
     from source_links import collect_sources
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -45,6 +47,14 @@ MAX_DOCUMENTS = max(1, min(int(os.getenv("RAG_MAX_DOCUMENTS", "3")), 5))
 ENABLE_QUERY_EXPANSION = os.getenv("RAG_QUERY_EXPANSION", "1") == "1"
 ENABLE_LLM_ROUTING = os.getenv("RAG_LLM_ROUTING", "1") == "1"
 DEBUG = os.getenv("RAG_DEBUG", "0") == "1"
+
+# ---- 第二層：資料充分性檢查（只用 Embedding + Pinecone，不呼叫 Gemini）----
+# Pinecone 相似度分數 >= MIN_RELEVANT_SCORE 的片段才算「相關」；
+# 相關片段數 < MIN_RELEVANT_HITS 就直接回覆資料不足，不進入 Gemini。
+# 分數高低依你的 Embedding 模型與 index metric 而定，請用實際問題調整（見 [Gate] log）。
+MIN_RELEVANT_SCORE = float(os.getenv("RAG_MIN_RELEVANT_SCORE", "0.35"))
+MIN_RELEVANT_HITS = max(1, int(os.getenv("RAG_MIN_RELEVANT_HITS", "1")))
+INSUFFICIENT_MESSAGE = "目前知識庫沒有足夠資料回答此問題。"
 
 if not all((PINECONE_API_KEY, PINECONE_INDEX_NAME, PINECONE_NAMESPACE,
             AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY,
@@ -331,8 +341,21 @@ def choose_context(hits: list[dict], query_count: int,
     return picked
 
 
-def response(answer: str, usage=None, sources: list[dict] | None = None) -> dict:
+def has_enough_evidence(hits: list[dict]) -> bool:
+    """第二層判斷：Pinecone 找到的片段中，是否有足夠相關的資料可回答。純規則，不呼叫 LLM。"""
+    scores = sorted((h["score"] for h in hits), reverse=True)
+    relevant = [s for s in scores if s >= MIN_RELEVANT_SCORE]
+    top = scores[0] if scores else 0.0
+    print(f"[Gate] top_score={top:.3f} relevant_hits={len(relevant)} "
+          f"(門檻 score>={MIN_RELEVANT_SCORE}, hits>={MIN_RELEVANT_HITS})", flush=True)
+    return len(relevant) >= MIN_RELEVANT_HITS
+
+
+def response(answer: str, usage=None, sources: list[dict] | None = None,
+             status: str = "answered") -> dict:
+    # status: answered（Gemini 回答）/ blocked（第一層攔截）/ insufficient（第二層資料不足）/ error
     return {
+        "status": status,
         "answer": answer,
         "sources": sources or [],
         "input_tokens": getattr(usage, "total_input_tokens", 0) if usage else 0,
@@ -374,7 +397,7 @@ evidence_ids 是本次真正用於回答的「證據 N」整數編號，不是 P
         content = str(getattr(result, "output_text", "") or "").strip()
         usage = getattr(result, "usage", None)
         if not content:
-            return response("模型未回傳有效回答。", usage)
+            return response("模型未回傳有效回答。", usage, status="error")
         payload = parse_llm_json(content)
         answer = payload.get("answer")
         if isinstance(answer, str) and answer.strip():
@@ -386,26 +409,46 @@ evidence_ids 是本次真正用於回答的「證據 N」整數編號，不是 P
     except Exception as exc:
         if DEBUG:
             print("Answer generation failed:", type(exc).__name__)
-        return response("回答模型暫時無法使用，請檢查 Gemini 設定。")
+        return response("回答模型暫時無法使用，請檢查 Gemini 設定。", status="error")
 
 
 def get_rag_answer(question: str) -> dict:
     question = str(question or "").strip()
-    if not question:
-        return response("請輸入問題。")
-    queries = plan_queries(question)
+
+    # ===== 第一層（後端防線）：純規則過濾，不呼叫 Embedding / Pinecone / Gemini =====
+    allowed, block_message = check_question(question)
+    if not allowed:
+        return response(block_message, status="blocked")
+
+    try:
+        # ===== 第二層：只用 Embedding + Pinecone 檢查知識庫有沒有足夠資料 =====
+        # 這一步用「原始問題」搜尋，結果之後會直接重用，不會多花一次查詢。
+        first_embedding = get_embedding(question)
+        first_hits = [h for m in query_pinecone(first_embedding, DISCOVERY_TOP_K)
+                      if (h := hit_from_match(m, 0))]
+    except Exception as exc:
+        if DEBUG:
+            print("Retrieval error:", repr(exc))
+        return response("檢索服務發生錯誤，請檢查 Embedding、Pinecone 與 Namespace 設定。",
+                        status="error")
+
+    if not has_enough_evidence(first_hits):
+        return response(INSUFFICIENT_MESSAGE, status="insufficient")  # 不呼叫 Gemini
+
+    # ===== 通過前兩層，才開始使用 Gemini（查詢改寫 → 文件路由 → 回答）=====
+    queries = plan_queries(question)  # queries[0] 一定是原始問題
     if DEBUG:
         print("Retrieval queries:", queries)
 
     try:
-        embeddings = [get_embedding(q) for q in queries]
-        discovered = []
-        for i, embedding in enumerate(embeddings):
+        embeddings = [first_embedding] + [get_embedding(q) for q in queries[1:]]
+        discovered = list(first_hits)  # 原始問題的結果已查過，直接重用
+        for i, embedding in enumerate(embeddings[1:], start=1):
             discovered.extend(h for m in query_pinecone(embedding, DISCOVERY_TOP_K)
                               if (h := hit_from_match(m, i)))
         discovered = merge_hits(discovered)
         if not discovered:
-            return response("目前資料庫沒有找到足以回答此問題的文件片段。")
+            return response(INSUFFICIENT_MESSAGE, status="insufficient")
 
         candidates = rank_documents(question, discovered)
         selected_docs = route_documents(question, candidates)
@@ -422,7 +465,7 @@ def get_rag_answer(question: str) -> dict:
         pool = merge_hits(pool)
         pool = [h for h in pool if not selected_docs or h["document_id"] in selected_docs]
         if not pool:
-            return response("無法在選定文件中找到足以回答此問題的內容。")
+            return response(INSUFFICIENT_MESSAGE, status="insufficient")
         # Fetch neighbors of top evidence from EACH subquery, not only the first hit.
         per_query = []
         for i in range(len(queries)):
@@ -438,10 +481,11 @@ def get_rag_answer(question: str) -> dict:
     except Exception as exc:
         if DEBUG:
             print("Retrieval error:", repr(exc))
-        return response("檢索服務發生錯誤，請檢查 Embedding、Pinecone 與 Namespace 設定。")
+        return response("檢索服務發生錯誤，請檢查 Embedding、Pinecone 與 Namespace 設定。",
+                        status="error")
 
     if not chosen:
-        return response("目前檢索結果不足以回答此問題。")
+        return response(INSUFFICIENT_MESSAGE, status="insufficient")
     return answer_with_sources(question, chosen)
 
 
