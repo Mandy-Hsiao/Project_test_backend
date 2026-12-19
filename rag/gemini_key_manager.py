@@ -30,30 +30,24 @@ load_dotenv(
 # 2. Timeout
 # ============================================================
 
-def _positive_seconds(name: str, default: float) -> float:
-    value = float(os.getenv(name, str(default)))
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} 必須為正數")
-    return value
-
-
+# 固定於程式內，不需新增或變更 Vercel 重試相關環境變數。
+# 只有 GEMINI_API_KEY_1 ～ GEMINI_API_KEY_7 仍從環境變數讀取，
+# 避免將 API Key 明文寫進 Git 或程式碼。
 CONNECT_TIMEOUT = 5.0
-READ_TIMEOUT = _positive_seconds("GEMINI_READ_TIMEOUT", 30.0)
+READ_TIMEOUT = 30.0
 WRITE_TIMEOUT = 10.0
 POOL_TIMEOUT = 5.0
 
 # 單次 Gemini 邏輯呼叫的重試預算，而非整個 RAG 請求的總時限。
 # HTTPX 各 timeout 為分階段的網路等待限制，並非硬性總牆鐘時間。
-CALL_BUDGET_SECONDS = _positive_seconds("GEMINI_CALL_BUDGET_SECONDS", 45.0)
+CALL_BUDGET_SECONDS = 45.0
 
-# 多輪輪巡設定：每輪依序嘗試所有可用 Key，成功立即返回。
-# 最多可讀入 20 把 Key；MAX_ATTEMPTS 與時間預算仍是額外的停止條件。
-MAX_ROUNDS = max(1, min(5, int(os.getenv("GEMINI_MAX_ROUNDS", "3"))))
-MAX_ATTEMPTS = max(1, min(20 * MAX_ROUNDS, int(
-    os.getenv("GEMINI_MAX_ATTEMPTS", str(20 * MAX_ROUNDS))
-)))
-RETRY_BASE_SECONDS = _positive_seconds("GEMINI_RETRY_BASE_SECONDS", 0.5)
-
+# 固定七個獨立 Project，每把 Key 最多三次嘗試。
+EXPECTED_KEY_COUNT = 7
+MAX_KEY_SLOTS = EXPECTED_KEY_COUNT
+MAX_ROUNDS = 3
+MAX_ATTEMPTS = EXPECTED_KEY_COUNT * MAX_ROUNDS  # 21
+RETRY_BASE_SECONDS = 0.5
 
 
 # ============================================================
@@ -79,33 +73,62 @@ _rate_limit_blocked_until = {}
 def load_gemini_api_keys():
 
     keys = []
+    source_slots = {}
+    configured_slots = []
+    missing_expected_slots = []
+    duplicated_slots = []
 
-    for index in range(1, 21):
+    for index in range(1, MAX_KEY_SLOTS + 1):
 
-        key = os.getenv(
-            f"GEMINI_API_KEY_{index}"
-        )
+        env_name = f"GEMINI_API_KEY_{index}"
+        key = (os.getenv(env_name) or "").strip()
 
         if not key:
+            if index <= EXPECTED_KEY_COUNT:
+                missing_expected_slots.append(env_name)
             continue
 
-        key = key.strip()
+        configured_slots.append(env_name)
 
-        if (
-            key
-            and key not in keys
-        ):
-            keys.append(key)
+        if key in source_slots:
+            duplicated_slots.append(
+                f"{env_name}={source_slots[key]}（重複）"
+            )
+            continue
 
+        source_slots[key] = env_name
+        keys.append(key)
+
+    # 僅記錄環境變數名稱、數量與是否重複，不記錄 API Key 的值。
+    print(
+        f"[Gemini] key_inventory expected={EXPECTED_KEY_COUNT} "
+        f"configured={len(configured_slots)} unique={len(keys)}",
+        flush=True
+    )
+    if missing_expected_slots:
+        print(
+            "[Gemini] missing_env=" + ", ".join(missing_expected_slots),
+            flush=True
+        )
+    if duplicated_slots:
+        print(
+            "[Gemini] duplicate_env=" + ", ".join(duplicated_slots),
+            flush=True
+        )
+    if len(keys) != EXPECTED_KEY_COUNT:
+        print(
+            f"[Gemini] 警告：預期 {EXPECTED_KEY_COUNT} 把，"
+            f"實際載入 {len(keys)} 把不重複的 Key。"
+            "請檢查 Vercel Production 環境變數。",
+            flush=True
+        )
 
     if not keys:
-
         raise RuntimeError(
             "找不到任何 Gemini API Key。"
             "請確認 GEMINI_API_KEY_1、"
             "GEMINI_API_KEY_2..."
         )
-
 
     return keys
 
@@ -313,14 +336,23 @@ def create_gemini_interaction(
         api_keys
     )
 
-    attempt_limit = min(key_count * MAX_ROUNDS, MAX_ATTEMPTS)
+    full_round_limit = key_count * MAX_ROUNDS
+    attempt_limit = min(full_round_limit, MAX_ATTEMPTS)
     started_at = time.monotonic()
 
     print(
-        f"[Gemini] model={model} max_rounds={MAX_ROUNDS} max_attempts={attempt_limit} "
+        f"[Gemini] model={model} keys={key_count}/{EXPECTED_KEY_COUNT} "
+        f"max_rounds={MAX_ROUNDS} max_attempts={attempt_limit} "
+        f"configured_max_attempts={MAX_ATTEMPTS} "
         f"read_timeout={READ_TIMEOUT:.1f}s retry_budget={CALL_BUDGET_SECONDS:.1f}s",
         flush=True
     )
+    if attempt_limit < full_round_limit:
+        print(
+            f"[Gemini] 固定最大嘗試次數 {MAX_ATTEMPTS} "
+            f"小於 {key_count} 把 × {MAX_ROUNDS} 輪 = {full_round_limit} 次。",
+            flush=True
+        )
 
     print(
         "\n========================================"
