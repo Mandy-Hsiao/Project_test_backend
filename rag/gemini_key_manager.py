@@ -49,6 +49,27 @@ MAX_KEY_SLOTS = EXPECTED_KEY_COUNT
 MAX_ROUNDS = 3
 MAX_ATTEMPTS = EXPECTED_KEY_COUNT * MAX_ROUNDS  # 21
 RETRY_BASE_SECONDS = 0.5
+# 429 未提供 Retry-After / RetryInfo 時，保守冷卻 60 秒，不立即重送。
+RATE_LIMIT_FALLBACK_SECONDS = 60.0
+
+
+# ============================================================
+# 2.1 每個 API Key 固定對應一個文字模型
+# ============================================================
+# 依 Google AI Studio 官方 Standard Free Tier 定價（2026-12-21）
+# 七把 Key 固定綁定六款文字生成模型；Key 1 與 Key 5 使用不同 Project 的同款模型。
+# 依使用者實際額度配置移除 gemini-3.6-flash。API Key 所屬 Project 須保持 Free Tier；
+# 「模型提供免費額度」不代表已開啟計費的 Project 不會被收費。
+# 只改這張表即可更換模型，不需新增任何環境變數。
+KEY_MODEL_MAP = {
+    1: "gemini-3.1-flash-lite",
+    2: "gemini-3.5-flash-lite",
+    3: "gemini-helium",
+    4: "gemini-3.8-flash",
+    5: "gemini-3.1-flash-lite",
+    6: "gemini-4-hydrogen",
+    7: "gemini-3-flash-preview",
+}
 
 
 # ============================================================
@@ -189,6 +210,10 @@ def extract_output_text(data):
 
     for part in parts:
 
+        # 某些模型回傳思考摘要；不能把它混入 SOP 使用者答案。
+        if part.get("thought"):
+            continue
+
         text = part.get(
             "text"
         )
@@ -248,7 +273,7 @@ def _retry_after_seconds(response, error_data):
 
 
 def _has_daily_quota_error(error_data):
-    """僅在結構化回應明確指出每日配額時，停止本次呼叫。"""
+    """只依結構化的 QuotaFailure 辨認每日配額，不把所有 429 當日用盡。"""
     if not isinstance(error_data, dict):
         return False
     error = error_data.get("error", {})
@@ -270,8 +295,10 @@ def _has_daily_quota_error(error_data):
                 continue
             quota = (
                 str(violation.get("quotaId", "")) + " " +
-                str(violation.get("quotaMetric", ""))
-            ).lower().replace("_", "").replace("-", "")
+                str(violation.get("quotaMetric", "")) + " " +
+                str(violation.get("quota_id", "")) + " " +
+                str(violation.get("quota_metric", ""))
+            ).lower().replace("_", "").replace("-", "").replace(" ", "")
             if "perday" in quota or "daily" in quota:
                 return True
     return False
@@ -318,7 +345,7 @@ def _is_daily_quota_blocked(state_key):
 
 def create_gemini_interaction(
     prompt: str,
-    model: str = "gemini-3.6-flash"
+    model: str = "gemini-3.1-flash-lite"
 ):
 
     if not prompt:
@@ -332,16 +359,25 @@ def create_gemini_interaction(
     key_slots = [slot for slot, _ in key_entries]
     api_keys = [key for _, key in key_entries]
     key_count = len(api_keys)
+    # model 參數保留以相容舊 rag_answer.py，但固定對應表優先，
+    # 避免外層原本傳入單一模型名稱，致使七把 Key 又共用同一模型。
+    key_models = [KEY_MODEL_MAP[slot] for slot in key_slots]
 
     full_round_limit = key_count * MAX_ROUNDS
     attempt_limit = min(full_round_limit, MAX_ATTEMPTS)
     started_at = time.monotonic()
 
     print(
-        f"[Gemini] model={model} keys={key_count}/{EXPECTED_KEY_COUNT} "
+        f"[Gemini] model_binding=fixed keys={key_count}/{EXPECTED_KEY_COUNT} "
         f"max_rounds={MAX_ROUNDS} max_attempts={attempt_limit} "
         f"configured_max_attempts={MAX_ATTEMPTS} "
         f"read_timeout={READ_TIMEOUT:.1f}s retry_budget={CALL_BUDGET_SECONDS:.1f}s",
+        flush=True
+    )
+    print(
+        "[Gemini] model_map=" + ", ".join(
+            f"Key {slot}={bound_model}" for slot, bound_model in zip(key_slots, key_models)
+        ),
         flush=True
     )
     if attempt_limit < full_round_limit:
@@ -372,16 +408,6 @@ def create_gemini_interaction(
 
     print(
         "========================================"
-    )
-
-
-    # ========================================================
-    # Gemini REST API
-    # ========================================================
-
-    url = (
-        "https://generativelanguage.googleapis.com/"
-        f"v1beta/models/{model}:generateContent"
     )
 
 
@@ -426,7 +452,10 @@ def create_gemini_interaction(
     attempts_started = 0
     invalid_key_indices = set()
     cooldown_until = [started_at] * key_count
-    states = [_quota_state_key(key, model) for key in api_keys]
+    states = [
+        _quota_state_key(key, bound_model)
+        for key, bound_model in zip(api_keys, key_models)
+    ]
     daily_exhausted_indices = {
         idx for idx, state_key in enumerate(states)
         if _is_daily_quota_blocked(state_key)
@@ -455,6 +484,7 @@ def create_gemini_interaction(
         round_no = offset // key_count + 1
         key_index = offset % key_count
         key_slot = key_slots[key_index]
+        bound_model = key_models[key_index]
 
         if key_index == 0:
             print(
@@ -498,7 +528,7 @@ def create_gemini_interaction(
             daily_exhausted_indices.add(key_index)
             print(
                 f"[Gemini] round={round_no}/{MAX_ROUNDS} "
-                f"skip Key {key_slot}：每日配額已耗盡",
+                f"skip Key {key_slot} model={bound_model}：每日配額已耗盡",
                 flush=True
             )
             # 已全部耗盡時，完成本輪的跳過日誌後終止。
@@ -509,7 +539,7 @@ def create_gemini_interaction(
         if key_index in invalid_key_indices:
             print(
                 f"[Gemini] round={round_no}/{MAX_ROUNDS} "
-                f"skip Key {key_slot}：認證或權限異常",
+                f"skip Key {key_slot} model={bound_model}：認證、權限或模型不可用",
                 flush=True
             )
             continue
@@ -518,7 +548,7 @@ def create_gemini_interaction(
         if delay > 0:
             print(
                 f"[Gemini] round={round_no}/{MAX_ROUNDS} "
-                f"skip Key {key_slot}：仍在冷卻（剩餘 {delay:.2f}s）",
+                f"skip Key {key_slot} model={bound_model}：仍在冷卻（剩餘 {delay:.2f}s）",
                 flush=True
             )
             continue
@@ -552,7 +582,7 @@ def create_gemini_interaction(
 
         print(
             f"\n第 {round_no}/{MAX_ROUNDS} 輪：嘗試 Gemini API Key "
-            f"{key_slot}/{EXPECTED_KEY_COUNT}"
+            f"{key_slot}/{EXPECTED_KEY_COUNT} model={bound_model}"
         )
 
         print(
@@ -573,9 +603,13 @@ def create_gemini_interaction(
 
 
         # ====================================================
-        # 發送 Gemini Request
+        # 發送 Gemini Request：只使用這把 Key 綁定的模型
         # ====================================================
 
+        url = (
+            "https://generativelanguage.googleapis.com/"
+            f"v1beta/models/{bound_model}:generateContent"
+        )
         attempt_started = time.monotonic()
         attempts_started += 1
         # 一般失敗的短暫退避；若收到 429，後續再延長該 Key 的冷卻。
@@ -585,7 +619,7 @@ def create_gemini_interaction(
 
         print(
             f"[Gemini] attempt={attempts_started}/{attempt_limit} "
-            f"key={key_slot} remaining={remaining:.1f}s "
+            f"key={key_slot} model={bound_model} remaining={remaining:.1f}s "
             f"read_timeout={actual_read_timeout:.1f}s request_start",
             flush=True
         )
@@ -667,7 +701,7 @@ def create_gemini_interaction(
 
 
         print(
-            f"[Gemini] HTTP {status_code} "
+            f"[Gemini] HTTP {status_code} key={key_slot} model={bound_model} "
             f"attempt={attempts_started} "
             f"elapsed={time.monotonic() - attempt_started:.1f}s",
             flush=True
@@ -781,14 +815,15 @@ def create_gemini_interaction(
 
             # 成功立即回傳；下一次請求仍從 Key 1 開始。
             print(
-                f"[Gemini] success Key {key_slot} "
+                f"[Gemini] success Key {key_slot} model={bound_model} "
                 f"total_elapsed={time.monotonic() - started_at:.1f}s",
                 flush=True
             )
 
             return SimpleNamespace(
                 output_text=output_text,
-                usage=usage
+                usage=usage,
+                model=bound_model
             )
 
 
@@ -830,7 +865,9 @@ def create_gemini_interaction(
         if status_code == 429:
 
             if _has_daily_quota_error(error_data):
-                # 每日配額只封鎖目前 Project，其他 Project 立即繼續。
+                # 每日配額只封鎖目前 Key 的固定模型，其他 Project 立即繼續。
+                # 此 Key 不改用另一模型；直到 Pacific midnight 才解除封鎖。
+                # 目前狀態存在記憶體，只會在同一 warm instance 跨請求保留。
                 daily_exhausted_indices.add(key_index)
                 reset_at = _next_daily_quota_reset()
                 if reset_at is not None:
@@ -843,7 +880,7 @@ def create_gemini_interaction(
 
                 print(
                     f"[Gemini] HTTP 429：Key {key_slot}/{EXPECTED_KEY_COUNT} "
-                    f"每日配額已達上限，跳過此 Key；"
+                    f"model={bound_model} 每日配額已達上限，跳過此 Key；"
                     f"已耗盡 {len(daily_exhausted_indices)}/{key_count} 組，"
                     f"重置時間={reset_text}。",
                     flush=True
@@ -860,7 +897,10 @@ def create_gemini_interaction(
                 8.0,
                 RETRY_BASE_SECONDS * 2 ** min(round_no - 1, 4)
             )
-            delay = max(server_delay, backoff)
+            delay = max(
+                server_delay if server_delay > 0 else RATE_LIMIT_FALLBACK_SECONDS,
+                backoff
+            )
             until = time.monotonic() + delay
             cooldown_until[key_index] = until
             _rate_limit_blocked_until[states[key_index]] = max(
@@ -870,7 +910,7 @@ def create_gemini_interaction(
 
             print(
                 f"[Gemini] HTTP 429：Key {key_slot}/{EXPECTED_KEY_COUNT} "
-                f"暫時限流，冷卻 {delay:.2f}s；立即切換其他可用 Key。",
+                f"model={bound_model} 暫時限流，冷卻 {delay:.2f}s；立即切換其他可用 Key。",
                 flush=True
             )
 
@@ -908,6 +948,21 @@ def create_gemini_interaction(
 
 
         # ====================================================
+        # 404：模型不存在、停止提供或此 Project 無法使用。
+        # 不同 Key 綁定不同模型，因此不應讓單一模型的 404
+        # 終止其他模型；不是每日配額，不封鎖到重置時間。
+        # ====================================================
+
+        if status_code == 404:
+            invalid_key_indices.add(key_index)
+            print(
+                f"[Gemini] HTTP 404：Key {key_slot} model={bound_model} "
+                "模型不可用，本次請求跳過；繼續下一組。",
+                flush=True
+            )
+            continue
+
+        # ====================================================
         # Gemini Server Error
         # ====================================================
 
@@ -934,7 +989,7 @@ def create_gemini_interaction(
         # ====================================================
         # 其他錯誤
         #
-        # 400 / 404 通常不是換 Key 能解決
+        # 400 等請求格式錯誤不應反覆送出
         # ====================================================
 
         print(
